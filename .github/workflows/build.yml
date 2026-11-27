@@ -13,6 +13,9 @@ jobs:
     name: Build Android APK
     runs-on: ubuntu-latest
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,10 +27,24 @@ jobs:
           java-version: '17'
 
       - name: Configure Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found"
+            exit 1
+          fi
+
+          echo "Using: $SDKMANAGER"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+      - name: Accept Android licenses
+        run: |
+          yes | "$SDKMANAGER" --licenses || true
 
       - name: Install Android packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Install Gradle 8.9
         uses: gradle/actions/setup-gradle@v6
@@ -43,7 +60,7 @@ jobs:
           SETTINGS_FILE=$(find extracted -type f \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print -quit)
 
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: Gradle settings file not found!"
+            echo "ERROR: Gradle project not found"
             find extracted -maxdepth 5 -type f
             exit 1
           fi
@@ -51,20 +68,17 @@ jobs:
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Found Gradle project: $PROJECT_DIR"
+          echo "Found project: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
 
       - name: Build APK
-        run: gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon
-
-      - name: Prepare APK
         run: |
-          mkdir -p artifact
-          cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk artifact/
+          gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: GalaxyProtection-APK
-          path: artifact/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           
