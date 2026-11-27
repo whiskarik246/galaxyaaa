@@ -1,84 +1,119 @@
-
-name: Build Galaxy Protection APK
+name: Build Android APK
 
 on:
-  push:
   workflow_dispatch:
+    inputs:
+      archive_path:
+        description: ZIP archive path uploaded by Galaxy APK Studio
+        required: true
+        type: string
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: galaxy-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-latest
-
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Java 17
-        uses: actions/setup-java@v5
+      - name: Validate and extract project ZIP
+        id: project
+        shell: bash
+        env:
+          ARCHIVE_PATH: ${{ inputs.archive_path }}
+        run: |
+          set -euo pipefail
+          case "$ARCHIVE_PATH" in incoming/*.zip) ;; *) echo "::error::Archive must be under incoming/ and end in .zip"; exit 1 ;; esac
+          test -f "$ARCHIVE_PATH" || { echo "::error::Archive not found"; exit 1; }
+          test "$(stat -c%s "$ARCHIVE_PATH")" -le $((45 * 1024 * 1024)) || { echo "::error::Archive exceeds 45 MiB"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          python3 - "$ARCHIVE_PATH" "$RUNNER_TEMP/unpacked" <<'PY'
+          import sys, zipfile, pathlib
+          archive, dest = sys.argv[1], pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(archive) as z:
+              infos = z.infolist()
+              if len(infos) > 20000: raise SystemExit("Too many ZIP entries")
+              total = 0
+              for info in infos:
+                  p = pathlib.PurePosixPath(info.filename)
+                  if p.is_absolute() or ".." in p.parts or "\\" in info.filename:
+                      raise SystemExit("Unsafe ZIP path: " + info.filename)
+                  total += info.file_size
+                  if total > 1024 * 1024 * 1024: raise SystemExit("Uncompressed ZIP exceeds 1 GiB")
+              z.extractall(dest)
+          PY
+          ROOT=""
+          while IFS= read -r candidate; do
+            if find "$candidate" -maxdepth 2 -type f \( -name build.gradle -o -name build.gradle.kts \) | grep -q .; then ROOT="$candidate"; break; fi
+          done < <(find "$RUNNER_TEMP/unpacked" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n')
+          if [ -z "$ROOT" ]; then echo "::error::No Gradle settings file found"; exit 1; fi
+          if [ ! -d "$ROOT/app" ]; then echo "::error::Gradle root has no app module"; exit 1; fi
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Project root: $ROOT"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK
-        run: |
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found"
-            exit 1
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+          yes | sdkmanager --licenses >/dev/null
+
+      - name: Detect Gradle version
+        id: gradle
+        working-directory: ${{ steps.project.outputs.root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=""
+          WRAPPER="gradle/wrapper/gradle-wrapper.properties"
+          DIST=""
+          if [ -f "$WRAPPER" ]; then
+            DIST=$(grep -E '^distributionUrl=' "$WRAPPER" | head -1 | cut -d= -f2-)
+            VERSION=$(echo "$DIST" | sed -E 's#.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)(-bin|-all)?\.zip#\1#')
+            [ "$VERSION" = "$DIST" ] && VERSION=""
           fi
+          if [ -z "$VERSION" ]; then
+            AGP=$(grep -RhoE 'com\.android\.application[^0-9]{0,40}[0-9]+\.[0-9]+\.[0-9]+' --include='*.gradle' --include='*.gradle.kts' . | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            case "$AGP" in
+              9.1.*) VERSION="9.3.1" ;;
+              9.0.*) VERSION="9.1.0" ;;
+              8.13.*|8.12.*) VERSION="8.13" ;;
+              8.11.*|8.10.*|8.9.*) VERSION="8.11.1" ;;
+              *) VERSION="9.3.1" ;;
+            esac
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Using Gradle $VERSION"
 
-          echo "Using: $SDKMANAGER"
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-
-      - name: Accept Android licenses
-        run: |
-          yes | "$SDKMANAGER" --licenses || true
-
-      - name: Install Android packages
-        run: |
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Install Gradle 8.9
-        uses: gradle/actions/setup-gradle@v6
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: ${{ steps.gradle.outputs.version }}
 
-      - name: Extract project ZIP
-        run: |
-          unzip -q GalaxyProtection-Android-Source.zip -d extracted
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.root }}
+        run: gradle --no-daemon :app:assembleDebug
 
-      - name: Find Gradle project
-        run: |
-          SETTINGS_FILE=$(find extracted -type f \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print -quit)
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: Gradle project not found"
-            find extracted -maxdepth 5 -type f
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Found project: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
-
-      - name: Build APK
-        run: |
-          gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon
-
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GalaxyProtection-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: galaxy-apk-${{ github.run_number }}
+          path: ${{ steps.project.outputs.root }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 14
           
