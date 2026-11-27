@@ -25,9 +25,6 @@ jobs:
 
       - name: Configure Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: 'latest'
-          packages: ''
 
       - name: Install Android packages
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
@@ -38,15 +35,36 @@ jobs:
           gradle-version: '8.9'
 
       - name: Extract project ZIP
-        run: unzip -q GalaxyProtection-Android-Source.zip -d project
+        run: |
+          unzip -q GalaxyProtection-Android-Source.zip -d extracted
+
+      - name: Find Gradle project
+        run: |
+          SETTINGS_FILE=$(find extracted -type f \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print -quit)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: Gradle settings file not found!"
+            find extracted -maxdepth 5 -type f
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Found Gradle project: $PROJECT_DIR"
 
       - name: Build APK
-        run: gradle -p project :app:assembleDebug --no-daemon
+        run: gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon
+
+      - name: Prepare APK
+        run: |
+          mkdir -p artifact
+          cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk artifact/
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: GalaxyProtection-APK
-          path: project/app/build/outputs/apk/debug/*.apk
+          path: artifact/*.apk
           if-no-files-found: error
           
